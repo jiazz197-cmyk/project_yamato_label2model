@@ -1,6 +1,6 @@
 # 容器化开发技术参考（依赖 / 镜像 / 挂载 / 边界）
 
-> 对应实现：**dev-first** 重构后的开发环境。日常使用看 [README.md](README.md)；本文记录构建阶段、依赖与缓存、挂载与 profile、前端 HMR 链路、训练架构边界、已知限制和本机验证结果。
+> 对应实现：**dev-first** 重构后的开发环境。日常使用看 [README.md](../README.md)；本文记录构建阶段、依赖与缓存、挂载与 profile、前端 HMR 链路、训练架构边界、已知限制和本机验证结果。生产部署看 [DEPLOY.md](DEPLOY.md)。
 >
 > 实现以仓库中的 `Dockerfile`、`docker-compose.yml`、`Makefile`、`.env.example`、`.devcontainer/devcontainer.json` 为准；若本文与这些文件冲突，以后者为准。
 
@@ -272,7 +272,7 @@ docker compose up -d web
 - **老库/新库约束不同（有意为之）**：旧库保留 Django training 的 `project/organization/created_by` 外键；新库只有 `base_model` 外键，跨域引用由 API 校验。软删除项目由 `ProjectRef.deleted_at` 过滤，行为与 Django `Project.objects` 一致；若后续要补外键，需要同时调整 `db_bootstrap` 的 stamp 逻辑和 ml-api 的启动顺序。
 - **训练镜像默认 CUDA 13.0（cu130）**：宿主机需要 NVIDIA Container Toolkit；`ml-worker` 使用 `gpus: all`。当前单张 RTX 4090 配 2 个训练 worker，两个任务共享同一张卡，不保证线性加速，显存不足会失败。
 - **开发默认凭据仅限本机**：数据库、MinIO、`ML_API_INTERNAL_TOKEN` 等默认值只适合单机；共享/生产必须通过 `.env` 覆盖。
-- **只有开发 compose**：无反向代理/TLS/多副本；生产编排、反向代理与 GPU 发布流水线属于 infra-3。
+- **生产编排独立于本文件**：单机私有化部署（gunicorn + 离线镜像交付 + 备份/升级）见 [DEPLOY.md](DEPLOY.md) 与 `docker-compose.prod.yml`；本文件只覆盖开发栈（runserver 热重载 + HMR）。
 - **端口只绑 `127.0.0.1`**：远程访问必须通过 VS Code Ports / SSH 转发 8080 与 8010；若需局域网/Tailscale 直连，要同时改 compose 的绑定地址与 `.env` 的 `HOST`/`FRONTEND_HOSTNAME`。
 - **镜像源假设**：默认使用国内 PyPI/APT/npm 与 NJU cu130 torch 镜像；ml 阶段使用 pip>=26 的 `--resume-retries`，网络环境不同时通过 build args 覆盖。
 

@@ -387,7 +387,7 @@ ls models/
 
 `docker compose --profile ml down -v` 会删除命名卷（`pgdata`/`miniodata`/`appdata`/`redisdata`），但不会删除 `./models`。`down` 会中断正在跑的训练；下次启动 ml-api 时对账会把遗留 `Running` 置 `Failed`。
 
-> 本机开发环境已跑通的关键结果见 [CONTAINER.md](CONTAINER.md) 的「验证结果」一节；最终验收以项目负责人核对为准。
+> 本机开发环境已跑通的关键结果见 [doc/CONTAINER.md](doc/CONTAINER.md) 的「验证结果」一节；最终验收以项目负责人核对为准。
 
 ## 常用 Make 命令
 
@@ -570,6 +570,16 @@ python label_studio/manage.py runserver 0.0.0.0:8080
 ```
 
 说明：app 依赖不再包含 torch/ultralytics/fastapi/uvicorn；需要本地调试 ml-api / ml-worker / 训练域测试时，额外安装 `services/requirements-ml.txt` 与对应 torch，或直接使用容器。训练域已不在 Django 侧，Django 只保留 `/api/training/` 网关。
+
+## 生产部署
+
+单机私有化（离线镜像交付 + `docker-compose.prod.yml` + 备份/升级）见 **[doc/DEPLOY.md](doc/DEPLOY.md)**。要点：`make prod-release` 组装离线 bundle（app/ml/postgres/redis/minio 五镜像 + 编排与备份脚本），目标机 `docker load` 后 `make prod-up` 启动；`.env.prod` 必填变量缺失时 compose 直接拒绝启动；训练侧车在 `ml` profile 中按需启用。
+
+## 文档索引
+
+- **[doc/DEV-CONTAINERS.md](doc/DEV-CONTAINERS.md)**：开发容器日常管理（启动/停止、改代码生效规则、日志、数据与排障）
+- **[doc/CONTAINER.md](doc/CONTAINER.md)**：容器化技术参考（构建阶段、依赖与缓存、挂载拓扑、HMR 链路、已知限制）
+- **[doc/DEPLOY.md](doc/DEPLOY.md)**：单机私有化生产部署（离线交付、升级回滚、备份恢复）
 
 ## 致谢
 
