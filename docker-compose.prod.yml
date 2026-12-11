@@ -1,0 +1,283 @@
+# ===========================================================================
+# 单机私有化生产编排（infra-3）
+#
+# 与 dev compose 的关键差异：
+#   - 镜像即交付物：所有服务用预构建镜像（IMAGE_TAG），不 build、不 bind mount 源码；
+#   - app 用 gunicorn（compose 无法部分覆盖镜像 CMD，必须写完整 command）；
+#   - 全部数据走 named volume，卷名带 yamato-label-studio-prod_ 前缀与 dev 栈隔离；
+#   - postgres/redis/minio 不发布任何宿主端口，app 8080 是唯一对外端口；
+#   - 训练侧车（ml-api / ml-worker）在 ml profile 中按需启动，无 GPU 机器默认 5 服务。
+#
+# 使用方式统一封装在 Makefile（prod-* target）与 doc/DEPLOY.md；
+# 所有入口必须带 --env-file .env.prod，否则会静默读到 dev 栈的 .env。
+# ===========================================================================
+name: yamato-label-studio-prod
+
+# 必填变量（无默认值）：.env.prod 缺失时 compose 拒绝启动。
+# IMAGE_TAG 对应 prod-build 生成的镜像 tag（默认 git describe）。
+x-secret-key: &secret-key ${SECRET_KEY:?请在 .env.prod 中设置 SECRET_KEY}
+x-postgres-password: &postgres-password ${POSTGRES_PASSWORD:?请在 .env.prod 中设置 POSTGRES_PASSWORD}
+x-minio-user: &minio-user ${MINIO_ROOT_USER:?请在 .env.prod 中设置 MINIO_ROOT_USER}
+x-minio-password: &minio-password ${MINIO_ROOT_PASSWORD:?请在 .env.prod 中设置 MINIO_ROOT_PASSWORD}
+x-ml-api-token: &ml-api-token ${ML_API_INTERNAL_TOKEN:?请在 .env.prod 中设置 ML_API_INTERNAL_TOKEN}
+
+# 应用与 ML 侧车共享的基础环境变量（沿用 dev compose 的全量共用模式）
+x-common-env: &common-env
+  DJANGO_SETTINGS_MODULE: core.settings.label_studio
+  DJANGO_DB: postgresql
+  BASE_DATA_DIR: /label-studio/data
+  LOCAL_MODEL_ROOT: /models
+  # HOST/ALLOWED_HOSTS 决定外部访问能否通过 Host 校验，必须按实际部署地址配置
+  HOST: ${HOST:?请在 .env.prod 中设置 HOST，如 http://<服务器IP或域名>:8080}
+  DEBUG: "0"
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SECRET_KEY: *secret-key
+  COLLECT_ANALYTICS: "0"
+  # 生产不用 HMR：FRONTEND_HMR 缺省即 0，FRONTEND_HOSTNAME 自动回落到 HOST
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?请在 .env.prod 中设置 ALLOWED_HOSTS（访问用的 IP/域名，不含端口）}
+  # PostgreSQL
+  POSTGRE_HOST: postgres
+  POSTGRE_PORT: "5432"
+  POSTGRE_USER: ${POSTGRES_USER:-labelstudio}
+  POSTGRE_PASSWORD: *postgres-password
+  POSTGRE_NAME: ${POSTGRES_DB:-labelstudio}
+  # Redis / django-rq
+  REDIS_ENABLED: "1"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DB: ${REDIS_DB:-0}
+  RQ_DEFAULT_TIMEOUT: ${RQ_DEFAULT_TIMEOUT:-180}
+  RQ_LONG_JOB_TIMEOUT: ${RQ_LONG_JOB_TIMEOUT:-86400}
+  # MinIO（bucket 由 app 启动时自动创建）
+  MINIO_STORAGE_ENDPOINT: ${MINIO_STORAGE_ENDPOINT:-http://minio:9000}
+  MINIO_STORAGE_BUCKET_NAME: ${MINIO_STORAGE_BUCKET_NAME:-labelstudio}
+  MINIO_STORAGE_ACCESS_KEY: *minio-user
+  MINIO_STORAGE_SECRET_KEY: *minio-password
+  # FastAPI 训练/推理编排服务
+  ML_API_URL: ${ML_API_URL:-http://ml-api:8991}
+  ML_API_INTERNAL_TOKEN: *ml-api-token
+  # 训练参数
+  TRAINING_ARTIFACTS_STORAGE_PREFIX: ${TRAINING_ARTIFACTS_STORAGE_PREFIX:-trained}
+  TRAINING_YOLO_VAL_SPLIT: ${TRAINING_YOLO_VAL_SPLIT:-0.2}
+  TRAINING_JOB_TIMEOUT: ${TRAINING_JOB_TIMEOUT:-604800}
+  TRAINING_IMAGE_MAX_BYTES: ${TRAINING_IMAGE_MAX_BYTES:-52428800}
+  MINIO_INIT_REQUIRED: ${MINIO_INIT_REQUIRED:-0}
+
+services:
+  postgres:
+    image: postgres:16.15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-labelstudio}
+      POSTGRES_USER: ${POSTGRES_USER:-labelstudio}
+      POSTGRES_PASSWORD: *postgres-password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - yamato-net
+
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - yamato-net
+
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: *minio-user
+      MINIO_ROOT_PASSWORD: *minio-password
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    networks:
+      - yamato-net
+
+  app:
+    image: yamato/label-studio-app:${IMAGE_TAG:?请在 .env.prod 中设置 IMAGE_TAG}
+    restart: unless-stopped
+    # compose 无法部分覆盖镜像 CMD：这里写完整 gunicorn 命令
+    command:
+      - gunicorn
+      - --chdir
+      - label_studio
+      - --bind
+      - 0.0.0.0:8080
+      - --workers
+      - "${GUNICORN_WORKERS:-2}"
+      - --timeout
+      - "120"
+      - --access-logfile
+      - "-"
+      - --error-logfile
+      - "-"
+      - core.wsgi:application
+    environment:
+      <<: *common-env
+      RUN_STARTUP_TASKS: "1"
+    ports:
+      # 唯一对外端口；默认绑全网卡，可用 APP_BIND 限定（如 127.0.0.1）
+      - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8080}:8080"
+    volumes:
+      - appdata:/label-studio/data
+      - models:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    networks:
+      - yamato-net
+
+  # Label Studio 异步任务 worker：与 dev 相同的队列消费配置
+  worker:
+    image: yamato/label-studio-app:${IMAGE_TAG:?请在 .env.prod 中设置 IMAGE_TAG}
+    restart: unless-stopped
+    command:
+      - rq
+      - worker-pool
+      - -n
+      - "${LS_WORKER_CONCURRENCY:-16}"
+      - -u
+      - redis://redis:6379/${REDIS_DB:-0}
+      - -w
+      - docker.rq_django_worker.DjangoWorker
+      - critical
+      - high
+      - default
+      - low
+    environment:
+      <<: *common-env
+      RUN_STARTUP_TASKS: "0"
+      RQ_HEALTHCHECK_QUEUE: default
+      RQ_HEALTHCHECK_MIN_WORKERS: ${LS_WORKER_CONCURRENCY:-16}
+    volumes:
+      - appdata:/label-studio/data
+    depends_on:
+      app:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "docker/healthcheck-worker.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    stop_grace_period: ${LS_WORKER_STOP_GRACE:-5m}
+    networks:
+      - yamato-net
+
+  # FastAPI 训练/推理编排（ml profile；启动脚本内含 Alembic 引导 + Running 对账）
+  ml-api:
+    profiles: ["ml"]
+    image: yamato/label-studio-ml:${IMAGE_TAG:?请在 .env.prod 中设置 IMAGE_TAG}
+    restart: unless-stopped
+    command: ["ml-api-start.sh"]
+    environment:
+      <<: *common-env
+      RUN_STARTUP_TASKS: "0"
+    volumes:
+      - models:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8991/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - yamato-net
+
+  ml-worker:
+    profiles: ["ml"]
+    image: yamato/label-studio-ml:${IMAGE_TAG:?请在 .env.prod 中设置 IMAGE_TAG}
+    restart: unless-stopped
+    gpus: all
+    shm_size: "4gb"
+    command:
+      - rq
+      - worker-pool
+      - -n
+      - "${ML_WORKER_CONCURRENCY:-2}"
+      - -u
+      - redis://redis:6379/${REDIS_DB:-0}
+      - training
+    environment:
+      <<: *common-env
+      RUN_STARTUP_TASKS: "0"
+      # 单卡并发共享显存；减少碎片，失败时更容易复用显存
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      # CPU 回退时的线程上限
+      OMP_NUM_THREADS: ${ML_WORKER_OMP_THREADS:-8}
+      RQ_HEALTHCHECK_QUEUE: training
+      RQ_HEALTHCHECK_MIN_WORKERS: ${ML_WORKER_CONCURRENCY:-2}
+    volumes:
+      - models:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ml-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "docker/healthcheck-worker.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    stop_grace_period: ${ML_WORKER_STOP_GRACE:-30s}
+    networks:
+      - yamato-net
+
+volumes:
+  pgdata:
+  miniodata:
+  appdata:
+  redisdata:
+  models:
+
+networks:
+  yamato-net:
+    driver: bridge

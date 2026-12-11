@@ -94,3 +94,19 @@ web/coverage-chunks
 .ua/
 
 .claude/
+
+AGENTS.md
+
+docs/project-intro-brief.md
+# 容器化模型目录（保留目录本身，内容不入库）
+models/*
+!models/.gitkeep
+
+# DSH 本地运行状态
+.dsh/
+
+# 生产部署本地文件（.env.prod 与备份产物不入库；release bundle 由 /dist/ 覆盖）
+.env.prod
+backups/
+
+.kilo/
