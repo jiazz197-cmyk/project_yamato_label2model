@@ -188,7 +188,7 @@ ENV DJANGO_SETTINGS_MODULE=core.settings.label_studio \
     BASE_DATA_DIR=/label-studio/data \
     LOCAL_MODEL_ROOT=/models \
     HOST=http://localhost:8080 \
-    DEBUG=1 \
+    DEBUG=0 \
     RUN_STARTUP_TASKS=1 \
     PYTHONPATH=/label-studio
 
@@ -229,7 +229,9 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=90s --retries=5 \
     CMD curl -fsS http://127.0.0.1:8080/health/ || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
-CMD ["python", "label_studio/manage.py", "runserver", "0.0.0.0:8080", "--noreload"]
+# 镜像默认命令是 gunicorn（无 compose 时的兜底）；dev compose 显式覆盖回 runserver。
+# --chdir label_studio 让 core 顶层可导入；DJANGO_SETTINGS_MODULE 由上方 ENV 提供。
+CMD ["gunicorn", "--chdir", "label_studio", "--bind", "0.0.0.0:8080", "--workers", "2", "--timeout", "120", "--access-logfile", "-", "--error-logfile", "-", "core.wsgi:application"]
 
 # ---------------------------------------------------------------------------
 # 7) ML 镜像：app 基础 + torch / ultralytics / FastAPI

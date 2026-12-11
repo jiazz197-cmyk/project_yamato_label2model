@@ -25,6 +25,10 @@ x-common-env: &common-env
   FRONTEND_HMR: ${FRONTEND_HMR:-1}
   FRONTEND_HOSTNAME: ${FRONTEND_HOSTNAME:-http://localhost:8010}
   DJANGO_HOSTNAME: ${DJANGO_HOSTNAME:-http://localhost:8080}
+  # 代码层默认值已收紧（CORS 关、ALLOWED_HOSTS 仅 localhost），
+  # 开发环境显式回填宽值保持原有体验；生产环境在 .env.prod 中按需配置。
+  CORS_ALLOW_ALL_ORIGINS: ${CORS_ALLOW_ALL_ORIGINS:-1}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,app}
   # PostgreSQL
   POSTGRE_HOST: postgres
   POSTGRE_PORT: "5432"

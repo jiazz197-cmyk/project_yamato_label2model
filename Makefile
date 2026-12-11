@@ -8,6 +8,13 @@
 #   make ml-up           启用训练/推理侧车（ml-api + ml-worker）
 #   make dev-logs / web-logs / worker-logs / ml-logs / workers-logs
 #
+# 单机私有化生产（详见 doc/DEPLOY.md）：
+#   make prod-build      构建带版本 tag 的 app/ml 镜像
+#   make prod-release    组装离线交付 bundle（dist/release-<tag>/）
+#   make prod-up         启动生产栈（.env.prod 必填）
+#   make prod-admin      非交互创建管理员
+#   make prod-backup / prod-restore
+#
 # VS Code：安装 Dev Containers 扩展后打开本目录，执行
 #   Dev Containers: Reopen in Container
 #
@@ -19,6 +26,8 @@
 .PHONY: dev-up dev-up-build dev-down dev-down-clean dev-ps dev-logs dev-rebuild \
         web-logs worker-logs workers-logs dev-shell ml-up ml-down ml-logs ml-rebuild env-setup \
         poetry-lock \
+        prod-build prod-release prod-up prod-up-ml prod-down prod-down-clean prod-ps prod-logs \
+        prod-admin prod-backup prod-restore prod-config \
         docker-build docker-up docker-up-build docker-down docker-down-clean \
         docker-ps docker-logs docker-config docker-build-ml docker-up-ml \
         docker-ps-ml docker-logs-ml docker-migrate-dev docker-makemigrations-dev \
@@ -88,6 +97,74 @@ poetry-lock:
 	docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
 		-v "$$PWD":/label-studio -w /label-studio \
 		yamato/label-studio-poetry:dev lock
+
+# ---------------------------------------------------------------------------
+# 单机私有化生产（infra-3；详见 doc/DEPLOY.md）
+# 所有 prod target 固定 --env-file .env.prod：不带该参数时会静默读到 dev 的 .env
+# ---------------------------------------------------------------------------
+IMAGE_TAG ?= $(shell git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)
+PROD_COMPOSE := docker compose -f docker-compose.prod.yml --env-file .env.prod
+
+prod-build:
+	docker build --network=host --target app -t yamato/label-studio-app:$(IMAGE_TAG) .
+	docker build --network=host --target ml -t yamato/label-studio-ml:$(IMAGE_TAG) .
+
+# 离线交付 bundle：五个镜像（app/ml 共享基础层；postgres/redis/minio 第三方镜像必须随包）
+prod-release:
+	@test -f .env.prod || { echo "错误：缺少 .env.prod（镜像清单核对需要它）"; exit 1; }
+	@mkdir -p dist/release-$(IMAGE_TAG)
+	docker save \
+		yamato/label-studio-app:$(IMAGE_TAG) \
+		yamato/label-studio-ml:$(IMAGE_TAG) \
+		postgres:16.15-alpine \
+		redis:7.4.12-alpine \
+		pgsty/minio:RELEASE.2026-08-04T00-00-00Z \
+		-o dist/release-$(IMAGE_TAG)/images-$(IMAGE_TAG).tar
+	cp docker-compose.prod.yml dist/release-$(IMAGE_TAG)/
+	cp .env.prod.example dist/release-$(IMAGE_TAG)/
+	cp doc/DEPLOY.md dist/release-$(IMAGE_TAG)/ 2>/dev/null || echo "警告：DEPLOY.md 不存在，跳过"
+	cp docker/prod-backup.sh docker/prod-restore.sh dist/release-$(IMAGE_TAG)/
+	@cd dist/release-$(IMAGE_TAG) && sha256sum images-$(IMAGE_TAG).tar docker-compose.prod.yml \
+		.env.prod.example DEPLOY.md prod-backup.sh prod-restore.sh > SHA256SUMS 2>/dev/null || \
+		cd dist/release-$(IMAGE_TAG) && sha256sum * > SHA256SUMS
+	@echo "bundle 就绪：dist/release-$(IMAGE_TAG)/"
+	@echo "镜像清单核对（应与上列五个一致）："
+	@$(PROD_COMPOSE) config --images
+
+prod-up:
+	$(PROD_COMPOSE) up -d
+
+# 训练/推理侧车（需 GPU + NVIDIA Container Toolkit）
+prod-up-ml:
+	$(PROD_COMPOSE) --profile ml up -d
+
+prod-down:
+	$(PROD_COMPOSE) --profile ml down
+
+# 危险：连数据卷一起删除
+prod-down-clean:
+	$(PROD_COMPOSE) --profile ml down -v
+
+prod-ps:
+	$(PROD_COMPOSE) --profile ml ps
+
+prod-logs:
+	$(PROD_COMPOSE) logs -f --tail=100
+
+prod-config:
+	$(PROD_COMPOSE) config
+
+# 非交互创建管理员：需先 export DJANGO_SUPERUSER_EMAIL / DJANGO_SUPERUSER_PASSWORD
+prod-admin:
+	@test -n "$$DJANGO_SUPERUSER_EMAIL" || { echo "用法：DJANGO_SUPERUSER_EMAIL=... DJANGO_SUPERUSER_PASSWORD=... make prod-admin"; exit 1; }
+	$(PROD_COMPOSE) exec -T app python label_studio/manage.py createsuperuser --noinput
+	$(PROD_COMPOSE) exec -T app python docker/ensure_admin_org.py $$DJANGO_SUPERUSER_EMAIL
+
+prod-backup:
+	docker/prod-backup.sh
+
+prod-restore:
+	docker/prod-restore.sh $(BACKUP)
 
 # ---------------------------------------------------------------------------
 # 兼容旧命令名

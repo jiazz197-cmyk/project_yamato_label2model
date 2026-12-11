@@ -291,10 +291,11 @@ INTERNAL_IPS = [  # django debug toolbar for django==2.2 requirement
 # Typical secure configuration is simply set CORS_ALLOW_ALL_ORIGINS = False in the env
 if allowed_origins := get_env_list('CORS_ALLOWED_ORIGINS'):
     CORS_ALLOWED_ORIGINS = allowed_origins
-elif allowed_origin_regexes := get_env_list('CORS_ALLOWED_ORIGIN_REGEXES'):
+elif allowed_origin_regexes := get_env_list('CORS_ORIGIN_REGEXES'):
     CORS_ALLOWED_ORIGIN_REGEXES = allowed_origin_regexes
 else:
-    CORS_ALLOW_ALL_ORIGINS = get_bool_env('CORS_ALLOW_ALL_ORIGINS', True)
+    # 私有化安全默认：不再默认放行所有来源；开发环境由 compose 显式回填宽值
+    CORS_ALLOW_ALL_ORIGINS = get_bool_env('CORS_ALLOW_ALL_ORIGINS', False)
 
 CORS_ALLOW_METHODS = [
     'DELETE',
@@ -304,7 +305,8 @@ CORS_ALLOW_METHODS = [
     'POST',
     'PUT',
 ]
-ALLOWED_HOSTS = get_env_list('ALLOWED_HOSTS', default=['*'])
+# 私有化安全默认：仅本机可访问；生产/开发环境通过 ALLOWED_HOSTS 显式配置
+ALLOWED_HOSTS = get_env_list('ALLOWED_HOSTS', default=['localhost', '127.0.0.1'])
 
 # Auth modules
 AUTH_USER_MODEL = 'users.User'
